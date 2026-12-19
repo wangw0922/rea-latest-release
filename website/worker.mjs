@@ -100,6 +100,37 @@ const htmlFallback = async (original, request, probeChanged, env) => {
   return env.ASSETS.fetch(request);
 };
 
+async function fetchSidecar(env, request) {
+  try {
+    return await env.ASSETS.fetch(request);
+  } catch (error) {
+    console.warn("Markdown asset lookup failed", error);
+    return null;
+  }
+}
+
+const multipartRanges = (response) =>
+  response?.status === 206 && mediaType(response) === "multipart/byteranges";
+
+async function lookupMarkdown(env, markdown, request, useMarkdown) {
+  const candidate = await fetchSidecar(
+    env,
+    useMarkdown
+      ? new Request(markdown, request)
+      : new Request(markdown, { method: "HEAD" }),
+  );
+  const metadata =
+    useMarkdown &&
+    ([304, 412, 416].includes(candidate?.status) || multipartRanges(candidate))
+      ? await fetchSidecar(env, new Request(markdown, { method: "HEAD" }))
+      : candidate;
+  if (!metadata?.ok || mediaType(metadata) === "text/html") {
+    await candidate?.body?.cancel();
+    return null;
+  }
+  return candidate;
+}
+
 export default {
   async fetch(request, env) {
     if (!["GET", "HEAD"].includes(request.method))
@@ -136,26 +167,15 @@ export default {
     markdown.pathname = url.pathname.endsWith("/")
       ? `${url.pathname}index.md`
       : url.pathname.slice(0, -5) + ".md";
-    const candidate = await env.ASSETS.fetch(
-      useMarkdown
-        ? new Request(markdown, request)
-        : new Request(markdown, { method: "HEAD" }),
-    );
-    const sidecarType = mediaType(candidate);
-    if (
-      (candidate.ok && sidecarType === "text/html") ||
-      (!candidate.ok && ![304, 412, 416].includes(candidate.status))
-    ) {
-      await candidate.body?.cancel();
-      return htmlFallback(original, request, probeChanged, env);
-    }
+    const candidate = await lookupMarkdown(env, markdown, request, useMarkdown);
+    if (!candidate) return htmlFallback(original, request, probeChanged, env);
     const response = new Response(
       useMarkdown ? candidate.body : original.body,
       useMarkdown ? candidate : original,
     );
     if (useMarkdown) {
       await original.body?.cancel();
-      if (candidate.status < 400)
+      if (candidate.status < 400 && !multipartRanges(candidate))
         response.headers.set("Content-Type", "text/markdown; charset=utf-8");
     } else {
       await candidate.body?.cancel();

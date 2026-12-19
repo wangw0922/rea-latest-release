@@ -14,6 +14,7 @@ from markdownify import MarkdownConverter
 import yaml
 
 from website import NOTES_FIXTURES, SITE_ORIGIN, indexable_pages, page_route, page_url, write_download_member
+from website_references import URL_EDGE_SPACE
 
 
 def write_json(path, value):
@@ -31,11 +32,18 @@ def escape_markdown_label(text):
 
 class ReadingMarkdown(MarkdownConverter):
     def escape(self, text, parent_tags):
-        if text and "a" in parent_tags:
+        if text and ("\\" in text or "[" in text or "]" in text):
             text = escape_markdown_label(text)
         text = super().escape(text, parent_tags)
         text = escape_entity_prefixes(text)
+        text = re.sub(r"^([ \t]*)>", r"\1&gt;", text, flags=re.MULTILINE)
         return text.replace("<", "&lt;")
+
+    def convert_th(self, el, text, parent_tags):
+        return super().convert_th(el, text.replace("|", r"\|"), parent_tags)
+
+    def convert_td(self, el, text, parent_tags):
+        return super().convert_td(el, text.replace("|", r"\|"), parent_tags)
 
     def convert_pre(self, el, text, parent_tags):
         longest = max((len(run) for run in re.findall(r"`+", text)), default=0)
@@ -58,6 +66,8 @@ def section_payload(main, canonical):
     for section in main.select("section.article-section[id]"):
         if not section.find("h2", recursive=False):
             continue
+        if section["id"] in sections:
+            raise ValueError(f"Duplicate copyable section ID {section['id']!r} on {canonical}")
         source = canonical + "#" + quote(section["id"], safe="")
         sections[section["id"]] = converter.convert_soup(section).strip() + "\n\n" + source
     if not sections:
@@ -118,14 +128,14 @@ def prepare_discovery(root, site):
     print("Prepared agent skill archive, discovery index, AI Catalog and ARD manifest.")
 
 
-def index_guide(site, path, soup, main, indexes):
+def has_edition_prefix(parts, soup):
+    language = (soup.html.get("lang") or "").lower() if soup.html else ""
+    return bool(parts and language and language != "en" and parts[0].lower() == language)
+
+
+def index_guide(site, edition, path, main, indexes):
     """Return the index URL relative to this guide, including on project Pages."""
-    parts = path.parent.relative_to(site).parts
-    language = soup.html.get("lang", "en") if soup.html else "en"
-    edition = site
-    if parts and language != "en" and parts[0] == language:
-        edition /= language
-        parts = parts[1:]
+    parts = path.parent.relative_to(edition).parts
     if not parts or parts[0] not in {"guides", "get-started", "first-investigation", "faq"}:
         return ""
     title = main.select_one("h1:not([hidden], [hidden] *)")
@@ -133,9 +143,11 @@ def index_guide(site, path, soup, main, indexes):
         return ""
 
     def heading_text(node):
-        if node.select_one("br, [hidden]"):
+        if node.select_one("br, [hidden], img[alt]"):
             node = copy(node)
             remove_hidden_descendants(node)
+            for image in node.select("img[alt]"):
+                image.replace_with(image["alt"])
             for line_break in node.find_all("br"):
                 line_break.replace_with(" ")
         return " ".join(node.get_text().split())
@@ -157,6 +169,16 @@ def index_guide(site, path, soup, main, indexes):
 def prepare_markdown(site):
     """Convert rendered reading pages, keeping code and resolving resource URLs."""
     converter = ReadingMarkdown(heading_style="ATX", bullets="-", escape_underscores=False)
+    excluded_tags = {"script", "style", "nav", "button", "svg"}
+    flow_classes = {"flow-label", "flow-node", "flow-note"}
+
+    def excluded(tag):
+        return (
+            tag.name in excluded_tags
+            or "home-page-nav" in tag.get("class", ())
+            or tag.get("aria-hidden") == "true"
+        )
+
     indexes = {}
     count = 0
     for path, source, metadata in indexable_pages(site, NOTES_FIXTURES):
@@ -164,34 +186,39 @@ def prepare_markdown(site):
         for template in soup.find_all("template"):
             if template.parent is not None:
                 template.decompose()
-        main = soup.find("main")
+        main = soup.find("main", hidden=False)
         if main is None:
             continue
-        for node in main.select('script, style, nav, button, svg, .home-page-nav, [aria-hidden="true"]'):
+        for node in main.find_all(excluded):
             if node.parent is not None:
                 node.decompose()
         sidecar = path.with_suffix(".md")
         if sidecar.exists():
             raise ValueError(f"Generated Markdown would overwrite {sidecar.relative_to(site)}")
-        index = index_guide(site, path, soup, main, indexes)
-        for node in main.select("span.flow-label, span.flow-node, span.flow-note"):
-            node.name = "div"
-        for image in main.select("img[alt]"):
-            image["alt"] = escape_markdown_label(image["alt"])
+        edition = site
+        parts = path.relative_to(site).parts
+        if has_edition_prefix(parts, soup):
+            edition /= parts[0]
+            parts = parts[1:]
+        index = index_guide(site, edition, path, main, indexes)
         canonical = page_url(site, path)
-        for node in main.select("[href], [src]"):
+        for node in main.find_all(True):
+            if node.name == "span" and not flow_classes.isdisjoint(node.get("class", ())):
+                node.name = "div"
+            elif node.name == "img" and node.has_attr("alt"):
+                label = escape_entity_prefixes(escape_markdown_label(node["alt"]))
+                node["alt"] = re.sub(r"([*_`])", r"\\\1", label).replace("<", "&lt;")
             for attribute in ("href", "src"):
                 if node.has_attr(attribute):
-                    destination = urljoin(canonical, node[attribute]).replace(" ", "%20")
+                    reference = node[attribute].strip(URL_EDGE_SPACE)
+                    destination = urljoin(canonical, reference).replace(" ", "%20")
                     destination = escape_entity_prefixes(destination)
                     node[attribute] = destination.replace("(", r"\(").replace(")", r"\)")
+            if node.name in {"a", "img"} and node.get("title"):
+                node["title"] = escape_entity_prefixes(node["title"].replace("\\", "\\\\"))
         title = metadata.titles[0] if metadata.titles else "REA"
         header = yaml.safe_dump({"title": title, "url": canonical}, allow_unicode=True, sort_keys=False)
         markdown = converter.convert_soup(main).strip()
-        sidecar.write_text(f"---\n{header}---\n\n{markdown}\n", encoding="utf-8")
-        parts = path.relative_to(site).parts
-        if parts[0] == (soup.html or {}).get("lang"):
-            parts = parts[1:]
         alternate = page_url(site, sidecar)
         links = (
             f'<link rel="alternate" type="text/markdown" href="{alternate}" />\n'
@@ -207,6 +234,7 @@ def prepare_markdown(site):
             source = source[:body_end] + section_payload(main, canonical) + source[body_end:]
         if head_end is not None:
             source = source[:head_end] + links + source[head_end:]
+        sidecar.write_text(f"---\n{header}---\n\n{markdown}\n", encoding="utf-8")
         path.write_text(source, encoding="utf-8")
         count += 1
     for edition, guides in indexes.items():
