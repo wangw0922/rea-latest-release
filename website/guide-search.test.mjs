@@ -167,14 +167,14 @@ await test("guide search displays results for a restored query", async (t) => {
     executablePath: process.env.REA_BROWSER_EXECUTABLE,
   });
   t.after(() => browser.close());
-  const page = await browser.newPage();
+  const page = await browser.newPage({ locale: "ar-EG" });
   const origin = "https://rea.tools";
   await page.route("**/*", (route) => {
     const url = new URL(route.request().url());
     if (url.pathname === "/")
       return route.fulfill({
         contentType: "text/html",
-        body: '<!doctype html><html lang="en"><meta name="guide-search" content="/index.json"><div class="page-heading"><p class="breadcrumb"></p></div><script src="/guide-search.js"></script></html>',
+        body: '<!doctype html><html lang="en"><meta name="Guide-Search" content="/index.json"><div class="page-heading"><p class="breadcrumb"></p></div><script src="/guide-search.js"></script></html>',
       });
     if (url.pathname === "/guide-search.js")
       return route.fulfill({
@@ -192,10 +192,42 @@ await test("guide search displays results for a restored query", async (t) => {
   });
   await page.goto(origin + "/");
   const input = page.getByRole("searchbox");
-  await input.fill("setup");
+  await t.test(
+    "a malformed index leaves no partial results before retry",
+    async () => {
+      await page.route(
+        origin + "/index.json",
+        (route) =>
+          route.fulfill({
+            json: [{ title: "Setup", path: "/setup/", sections: [] }, null],
+          }),
+        { times: 1 },
+      );
+      await input.fill("set", { timeout: 3000 });
+      await page
+        .getByText("Guide search unavailable")
+        .waitFor({ timeout: 3000 });
+      assert.equal(await page.getByRole("link").count(), 0);
+    },
+  );
+  await input.fill("setup", { timeout: 3000 });
   await page.getByRole("link", { name: "Setup" }).click({ timeout: 3000 });
   await page.goBack();
   assert.equal(await input.inputValue(), "setup");
   await page.getByRole("link", { name: "Setup" }).waitFor({ timeout: 3000 });
-  assert.equal(await page.getByRole("status").textContent(), "Results (1)");
+  const status = page.getByRole("status");
+  assert.equal(await status.textContent(), "Results (1)");
+
+  await t.test(
+    "search falls back to the browser locale without a page language",
+    async () => {
+      await page.evaluate(() =>
+        document.documentElement.removeAttribute("lang"),
+      );
+      await input.fill("SETUP");
+      await status.filter({ hasText: /\S/ }).waitFor({ timeout: 3000 });
+      assert.equal(await status.textContent(), "Results (١)");
+      assert.equal(await page.getByRole("link", { name: "Setup" }).count(), 1);
+    },
+  );
 });

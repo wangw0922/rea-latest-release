@@ -6,9 +6,12 @@ import {
   hasAndroidBootImageMagic,
   hasAndroidBootImageMagicPrefix,
 } from "./androidBootImageFormat.js";
-import { hasAndroidDtboMagic } from "./firmware/androidDtboFormat.js";
+import {
+  hasAndroidDtboMagic,
+  hasTruncatedAndroidDtboMagic,
+} from "./firmware/androidDtboFormat.js";
 import { hasBinaryPlistHeaderPrefix } from "./apple/appleArchiveFormat.js";
-import { hasImage4Prefix } from "./apple/image4.js";
+import { hasImage4Prefix, image4TruncatedMagicPrefix } from "./apple/image4.js";
 import { hasApplePefMagic, hasTruncatedApplePefMagic } from "./apple/pef.js";
 import {
   hasDfuSePrefix,
@@ -98,10 +101,11 @@ import {
   hasBink2Header,
   hasOggOpusHeader,
   hasRiffXma2Header,
+  hasTruncatedVulkanPipelineCacheMagic,
   hasVulkanPipelineCacheHeader,
 } from "./mediaAssetFormats.js";
 import { hasWxapkgEncryptedMagic, hasWxapkgMagic } from "./wxapkgFormat.js";
-import { swfSignature } from "./swfSignature.js";
+import { swfSignature, truncatedSwfSignature } from "./swfSignature.js";
 import { hasZipSignature } from "./zipPackageFormat.js";
 
 export const STANDALONE_ARTIFACT_FORMATS = [
@@ -225,7 +229,11 @@ export const ARTIFACT_FORMAT_RECOGNIZERS = [
     "wxapkg",
     (prefix) => hasWxapkgEncryptedMagic(prefix) || hasWxapkgMagic(prefix),
   ),
-  when("apple-img4", hasImage4Prefix),
+  ({ prefix, fileSize }) =>
+    hasImage4Prefix(prefix) ||
+    image4TruncatedMagicPrefix(prefix, fileSize) !== undefined
+      ? { state: "recognized", format: "apple-img4" }
+      : undefined,
   ({ prefix, fileSize }) =>
     hasApplePefMagic(prefix) || hasTruncatedApplePefMagic(prefix, fileSize)
       ? { state: "recognized", format: "apple-pef" }
@@ -254,8 +262,15 @@ export const ARTIFACT_FORMAT_RECOGNIZERS = [
       : undefined,
   when("riff-xma2", hasRiffXma2Header),
   when("bink2", hasBink2Header),
-  when("vulkan-pipeline-cache", hasVulkanPipelineCacheHeader),
-  when("uimage", hasUImageMagic),
+  ({ prefix, fileSize }) =>
+    hasVulkanPipelineCacheHeader(prefix) ||
+    hasTruncatedVulkanPipelineCacheMagic(prefix, fileSize)
+      ? { state: "recognized", format: "vulkan-pipeline-cache" }
+      : undefined,
+  ({ prefix, fileSize }) =>
+    hasUImageMagic(prefix, fileSize)
+      ? { state: "recognized", format: "uimage" }
+      : undefined,
   ({ prefix }) => {
     const mcuboot = recognizeMcubootPrefix(prefix);
     if (mcuboot === undefined) return undefined;
@@ -263,15 +278,25 @@ export const ARTIFACT_FORMAT_RECOGNIZERS = [
       ? { state: "recognized", format: "mcuboot" }
       : { state: "refused", format: "mcuboot", reason: MCUBOOT_V1_REFUSAL };
   },
-  when("nso", hasNsoMagic),
-  when("nro", hasNroMagic),
+  ({ prefix, fileSize }) =>
+    hasNsoMagic(prefix, fileSize)
+      ? { state: "recognized", format: "nso" }
+      : undefined,
+  ({ prefix, fileSize }) =>
+    hasNroMagic(prefix, fileSize)
+      ? { state: "recognized", format: "nro" }
+      : undefined,
   ({ prefix, fileSize }) =>
     hasAndroidBootImageMagic(prefix) ||
     (fileSize < ANDROID_BOOT_MAGIC.length &&
       hasAndroidBootImageMagicPrefix(prefix))
       ? { state: "recognized", format: "android-boot-image" }
       : undefined,
-  when("android-dtbo", hasAndroidDtboMagic),
+  ({ prefix, fileSize }) =>
+    hasAndroidDtboMagic(prefix) ||
+    hasTruncatedAndroidDtboMagic(prefix, fileSize)
+      ? { state: "recognized", format: "android-dtbo" }
+      : undefined,
   when("android-vbmeta", hasAndroidVbmetaMagic),
   whenClaimed("android-ota-payload", recognizeAndroidOtaPayload),
   whenClaimed("ubi-image", recognizeUbiImage),
@@ -338,9 +363,16 @@ export const ARTIFACT_FORMAT_RECOGNIZERS = [
     "windows-prefetch",
     (prefix) => hasPrefetchSignature(prefix) || hasMamSignature(prefix),
   ),
-  when("swf", (prefix) => swfSignature(prefix) !== undefined),
+  ({ prefix, fileSize }) =>
+    swfSignature(prefix) !== undefined ||
+    truncatedSwfSignature(prefix, fileSize) !== undefined
+      ? { state: "recognized", format: "swf" }
+      : undefined,
   when("ntfs-mft", hasMftFileRecordHeader),
-  when("systemd-journal", hasSystemdJournalHeader),
+  ({ prefix, fileSize }) =>
+    hasSystemdJournalHeader(prefix, fileSize)
+      ? { state: "recognized", format: "systemd-journal" }
+      : undefined,
   ({ prefix, fileSize }) =>
     hasAuditdLogRecord(prefix) ||
     (prefix.length >= fileSize && isTruncatedAuditdRecordHeader(prefix))

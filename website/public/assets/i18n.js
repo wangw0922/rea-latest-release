@@ -28,7 +28,8 @@ function rememberLanguage(code) {
 }
 
 function followLanguage(link) {
-  const choose = () => {
+  const choose = (event) => {
+    if (event.defaultPrevented) return;
     const target = new URL(link.href);
     target.hash = window.location.hash;
     link.href = target.href;
@@ -36,11 +37,13 @@ function followLanguage(link) {
   };
   link.addEventListener("click", choose);
   link.addEventListener("auxclick", (event) => {
-    if (event.button === 1) choose();
+    if (event.button === 1) choose(event);
   });
 }
 
-document.querySelectorAll("[data-language]").forEach(followLanguage);
+document
+  .querySelectorAll("details.language-picker a[data-language]")
+  .forEach(followLanguage);
 
 const picker = document.querySelector(".language-picker");
 if (picker !== null) {
@@ -110,7 +113,7 @@ function offerLanguage(link, current) {
 }
 
 function suggestLanguage() {
-  if (picker === null) return;
+  if (picker === null || typeof Intl.Locale !== "function") return;
   let storage;
   try {
     storage = localStorage;
@@ -126,7 +129,10 @@ function suggestLanguage() {
   const translated = new Set(
     [...document.querySelectorAll("link[hreflang]")]
       .filter((link) =>
-        link.rel.toLowerCase().split(/\s+/).includes("alternate"),
+        link.rel
+          .toLowerCase()
+          .split(/[ \t\n\f\r]+/)
+          .includes("alternate"),
       )
       .map((link) => link.hreflang.toLowerCase()),
   );

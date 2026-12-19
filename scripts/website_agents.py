@@ -13,8 +13,20 @@ from bs4 import BeautifulSoup
 from markdownify import MarkdownConverter
 import yaml
 
-from website import NOTES_FIXTURES, SITE_ORIGIN, indexable_pages, page_route, page_url, write_download_member
+from website import (
+    NOTES_FIXTURES, SITE_ORIGIN, available_markdown_sidecar, indexable_pages,
+    page_route, page_url, write_download_member,
+)
 from website_references import URL_EDGE_SPACE
+
+
+PUBLIC_SKILL_NAME = "reverse-engineer-anything"
+DISCOVERY_DIRECTORY = ".well-known/agent-skills"
+SKILL_ARCHIVE_PATH = f"{DISCOVERY_DIRECTORY}/{PUBLIC_SKILL_NAME}.zip"
+SKILL_INDEX_PATH = f"{DISCOVERY_DIRECTORY}/index.json"
+AI_CATALOG_PATH = ".well-known/ai-catalog.json"
+ARD_PATH = ".well-known/ard.json"
+DISCOVERY_PATHS = (SKILL_ARCHIVE_PATH, SKILL_INDEX_PATH, AI_CATALOG_PATH, ARD_PATH)
 
 
 def write_json(path, value):
@@ -30,6 +42,10 @@ def escape_markdown_label(text):
     return re.sub(r"([\\\[\]])", r"\\\1", text)
 
 
+def escape_separator_lines(text):
+    return re.sub(r"^([ \t]*)(?=([-_])(?:[ \t]*\2){2,}[ \t]*$)", r"\1\\", text, flags=re.MULTILINE)
+
+
 class ReadingMarkdown(MarkdownConverter):
     def escape(self, text, parent_tags):
         if text and ("\\" in text or "[" in text or "]" in text):
@@ -37,13 +53,39 @@ class ReadingMarkdown(MarkdownConverter):
         text = super().escape(text, parent_tags)
         text = escape_entity_prefixes(text)
         text = re.sub(r"^([ \t]*)>", r"\1&gt;", text, flags=re.MULTILINE)
+        text = re.sub(r"^([ \t]*)(?=#{1,6}(?:[ \t]|$))", r"\1\\", text, flags=re.MULTILINE)
+        text = text.replace("`", r"\`")
+        text = re.sub(r"^([ \t]*)(?=~{3,})", r"\1\\", text, flags=re.MULTILINE)
+        if parent_tags.isdisjoint(("h1", "h2", "h3", "h4", "h5", "h6")):
+            text = re.sub(r"^([ \t]*)([0-9]{1,9}[.)]|[+-])(?=[ \t]|$)",
+                          lambda m: m[1] + m[2][:-1] + "\\" + m[2][-1], text, flags=re.MULTILINE)
+            if "p" not in parent_tags:
+                text = escape_separator_lines(text)
         return text.replace("<", "&lt;")
+
+    def convert_p(self, el, text, parent_tags):
+        if "_inline" not in parent_tags:
+            text = escape_separator_lines(text)
+        return super().convert_p(el, text, parent_tags)
+
+    def convert_hN(self, n, el, text, parent_tags):
+        if "_inline" not in parent_tags:
+            text = re.sub(r"(?<!\S)(#+)\s*$", r"\\\1", text)
+        return super().convert_hN(n, el, text, parent_tags)
 
     def convert_th(self, el, text, parent_tags):
         return super().convert_th(el, text.replace("|", r"\|"), parent_tags)
 
     def convert_td(self, el, text, parent_tags):
         return super().convert_td(el, text.replace("|", r"\|"), parent_tags)
+
+    def convert_code(self, el, text, parent_tags):
+        if "_noformat" in parent_tags or text == text.strip(" "):
+            return super().convert_code(el, text, parent_tags)
+        longest = max((len(run) for run in re.findall(r"`+", text)), default=0)
+        delimiter = "`" * (longest + 1)
+        padding = " " if text.strip(" ") else ""
+        return f"{delimiter}{padding}{text}{padding}{delimiter}"
 
     def convert_pre(self, el, text, parent_tags):
         longest = max((len(run) for run in re.findall(r"`+", text)), default=0)
@@ -78,7 +120,7 @@ def section_payload(main, canonical):
 
 def prepare_discovery(root, site):
     """Publish the complete skill, including its relative reference documents."""
-    source = root / ".agents/skills/reverse-engineer-anything"
+    source = root / ".agents/skills" / PUBLIC_SKILL_NAME
     manifest = source / "SKILL.md"
     skill = manifest.read_bytes()
     reader = Path(__file__).with_name("read-authored-skill-manifest.mjs")
@@ -89,15 +131,14 @@ def prepare_discovery(root, site):
     name, description = metadata["name"], metadata["description"]
     if name != source.name:
         raise ValueError(f"Public skill name {name!r} must match its folder {source.name!r}")
-    discovery = site / ".well-known/agent-skills"
-    discovery.mkdir(parents=True, exist_ok=True)
-    artifact = discovery / f"{name}.zip"
+    artifact = site / SKILL_ARCHIVE_PATH
+    artifact.parent.mkdir(parents=True, exist_ok=True)
     with ZipFile(artifact, "w") as archive:
         for path in [manifest, *sorted(source.glob("references/**/*.md"))]:
             relative = path.relative_to(source)
             write_download_member(archive, f"{name}/{relative.as_posix()}", skill if path == manifest else path.read_bytes())
-    artifact_url = f"{SITE_ORIGIN}/.well-known/agent-skills/{artifact.name}"
-    write_json(discovery / "index.json", {
+    artifact_url = f"{SITE_ORIGIN}/{SKILL_ARCHIVE_PATH}"
+    write_json(site / SKILL_INDEX_PATH, {
         "$schema": "https://schemas.agentskills.io/discovery/0.2.0/schema.json",
         "skills": [{
             "name": name, "type": "archive", "description": description,
@@ -112,12 +153,12 @@ def prepare_discovery(root, site):
         "type": "application/zip",
         "url": artifact_url,
     }
-    write_json(site / ".well-known/ai-catalog.json", {
+    write_json(site / AI_CATALOG_PATH, {
         "specVersion": "1.0",
         "host": {"displayName": "REA", "documentationUrl": f"{SITE_ORIGIN}/get-started/"},
         "entries": [entry],
     })
-    write_json(site / ".well-known/ard.json", {"entries": [{
+    write_json(site / ARD_PATH, {"entries": [{
         **entry,
         "representativeQueries": [
             "Explain how a feature works in a shipped executable using REA.",
@@ -152,16 +193,19 @@ def index_guide(site, edition, path, main, indexes):
                 line_break.replace_with(" ")
         return " ".join(node.get_text().split())
 
+    title_text = heading_text(title)
+    if not title_text:
+        return ""
     target = edition / "guide-search.json"
-    if edition not in indexes and target.exists():
+    if edition not in indexes and (target.exists() or target.is_symlink()):
         raise ValueError(f"Generated guide index would overwrite {target.relative_to(site)}")
     route = page_route(edition, path)
     sections = [
-        [heading_text(heading), quote(heading.parent["id"], safe="")]
-        for heading in main.select("section[id] > h2:not([hidden], [hidden] *)") if heading.parent["id"]
+        [label, quote(heading.parent["id"], safe="")]
+        for heading in main.select("section[id] > h2:not([hidden], [hidden] *)") if heading.parent["id"] and (label := heading_text(heading))
     ]
     indexes.setdefault(edition, []).append({
-        "title": heading_text(title), "path": route, "sections": sections,
+        "title": title_text, "path": route, "sections": sections,
     })
     return "../" * len(parts) + "guide-search.json"
 
@@ -181,20 +225,22 @@ def prepare_markdown(site):
 
     indexes = {}
     count = 0
-    for path, source, metadata in indexable_pages(site, NOTES_FIXTURES):
+    indexable_paths = []
+    for path, source, metadata in indexable_pages(site):
+        indexable_paths.append(path)
+        if path.relative_to(site).as_posix() in NOTES_FIXTURES:
+            continue
         soup = BeautifulSoup(source, "html.parser")
         for template in soup.find_all("template"):
             if template.parent is not None:
                 template.decompose()
-        main = soup.find("main", hidden=False)
+        main = soup.select_one("main:not([hidden], [hidden] *)")
         if main is None:
             continue
         for node in main.find_all(excluded):
             if node.parent is not None:
                 node.decompose()
-        sidecar = path.with_suffix(".md")
-        if sidecar.exists():
-            raise ValueError(f"Generated Markdown would overwrite {sidecar.relative_to(site)}")
+        sidecar = available_markdown_sidecar(site, path)
         edition = site
         parts = path.relative_to(site).parts
         if has_edition_prefix(parts, soup):
@@ -222,9 +268,9 @@ def prepare_markdown(site):
         alternate = page_url(site, sidecar)
         links = (
             f'<link rel="alternate" type="text/markdown" href="{alternate}" />\n'
-            f'<link rel="ard" type="application/json" href="{SITE_ORIGIN}/.well-known/ard.json" />\n'
-            f'<link rel="ai-catalog" type="application/ai-catalog+json" href="{SITE_ORIGIN}/.well-known/ai-catalog.json" />\n'
-            f'<link rel="related" type="application/json" title="Agent skills index" href="{SITE_ORIGIN}/.well-known/agent-skills/index.json" />\n'
+            f'<link rel="ard" type="application/json" href="{SITE_ORIGIN}/{ARD_PATH}" />\n'
+            f'<link rel="ai-catalog" type="application/ai-catalog+json" href="{SITE_ORIGIN}/{AI_CATALOG_PATH}" />\n'
+            f'<link rel="related" type="application/json" title="Agent skills index" href="{SITE_ORIGIN}/{SKILL_INDEX_PATH}" />\n'
         )
         if index:
             links += f'<meta name="guide-search" content="{index}" />\n'
@@ -240,3 +286,4 @@ def prepare_markdown(site):
     for edition, guides in indexes.items():
         write_json(edition / "guide-search.json", guides)
     print(f"Prepared Markdown for {count} reading pages.")
+    return indexable_paths
