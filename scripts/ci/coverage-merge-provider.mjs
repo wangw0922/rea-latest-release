@@ -146,14 +146,40 @@ function expand(values) {
   return counts;
 }
 
+function unpackColumns(columns) {
+  if (
+    !Array.isArray(columns) ||
+    columns.length !== 4 ||
+    !columns.every(
+      (column) => Array.isArray(column) && column.length === columns[0].length,
+    )
+  )
+    throw new Error("Invalid coverage locations");
+  const [names, statements, functions, branches] = columns;
+  const maps = Object.create(null);
+  for (let i = 0; i < names.length; i++) {
+    const name = names[i];
+    if (typeof name !== "string" || Object.hasOwn(maps, name))
+      throw new Error("Invalid coverage locations");
+    maps[name] = [statements[i], functions[i], branches[i]];
+  }
+  return maps;
+}
+
 function decodeLocations(raw, packed) {
-  const maps = JSON.parse(raw.toString());
+  let maps = JSON.parse(raw.toString());
+  if (packed === "columns") {
+    maps = unpackColumns(maps);
+    packed = "binary-span";
+  }
   if (!packed) return maps;
+  const keyed =
+    packed === "keyed" || packed === "implicit-if" || packed === "binary-span";
   const format = packed === "keyed" ? "pairs" : packed;
   for (const name of Object.keys(maps)) {
     const map = maps[name];
     if (!Array.isArray(map)) continue;
-    const path = packed === "keyed" && map.length === 3 ? name : map.shift();
+    const path = keyed && map.length === 3 ? name : map.shift();
     if (
       map.length !== 3 ||
       typeof path !== "string" ||
@@ -172,11 +198,38 @@ function decodeLocations(raw, packed) {
   return maps;
 }
 
-function mergeFile(target, map, counts, { compact, firstPair, counterIds }) {
+function unpackBranchHits(values, branchPairs) {
+  let written = 0;
+  for (let i = 0; i < values.length; i++) {
+    const left = values[i];
+    if (Array.isArray(left)) {
+      if (left.some((value) => !Number.isSafeInteger(value)))
+        throw new Error("Invalid coverage counters");
+      values[written++] = left;
+      continue;
+    }
+    const right = values[++i];
+    if (!Number.isSafeInteger(left) || !Number.isSafeInteger(right))
+      throw new Error("Invalid coverage counters");
+    const pair = (branchPairs[written] ??= [0, 0]);
+    pair[0] = left;
+    pair[1] = right;
+    values[written++] = pair;
+  }
+  values.length = written;
+}
+
+function mergeFile(
+  target,
+  map,
+  counts,
+  { compact, pairs, firstPair, counterIds, branchPairs },
+) {
   const packed = compact && Array.isArray(counts);
   if (packed && (counts.length !== 3 || !counts.every(Array.isArray)))
     throw new Error("Invalid coverage counters");
   const hits = packed ? { s: counts[0], f: counts[1], b: counts[2] } : counts;
+  if (packed && pairs) unpackBranchHits(hits.b, branchPairs);
   if (target && !target.all && !map.all && !target.bT && !map.bT) {
     const ids = alignedIds(target, map, hits, {
       firstPair,
@@ -188,6 +241,7 @@ function mergeFile(target, map, counts, { compact, firstPair, counterIds }) {
       return;
     }
   }
+  if (packed && pairs) branchPairs.length = 0;
   const { meta, ...locations } = map;
   const { s, f, b } = hits;
   return packed
@@ -220,6 +274,10 @@ const locationPacking = new Map([
   ["v13:", "anonymous"],
   ["v14:", "pairs"],
   ["v15:", "keyed"],
+  ["v16:", "keyed"],
+  ["v17:", "implicit-if"],
+  ["v18:", "binary-span"],
+  ["v19:", "columns"],
 ]);
 
 function createCoverageMerger(coverage) {
@@ -284,7 +342,13 @@ function createCoverageMerger(coverage) {
         ? coverage.toJSON()
         : undefined;
     const pending = Object.create(null);
-    const options = { compact, firstPair: previous.merged === 1, counterIds };
+    const options = {
+      compact,
+      branchPairs: [],
+      pairs: ["v16:", "v17:", "v18:", "v19:"].includes(prefix),
+      firstPair: previous.merged === 1,
+      counterIds,
+    };
     for (const name of names) {
       const target = targets?.[name]?.toJSON();
       const file = mergeFile(target, previous.maps[name], files[name], options);
