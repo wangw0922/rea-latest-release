@@ -149,20 +149,19 @@ function expand(values) {
 function decodeLocations(raw, packed) {
   const maps = JSON.parse(raw.toString());
   if (!packed) return maps;
+  const format = packed === "keyed" ? "pairs" : packed;
   for (const name of Object.keys(maps)) {
     const map = maps[name];
     if (!Array.isArray(map)) continue;
-    const [path, statements, functions, branches] = map;
+    const path = packed === "keyed" && map.length === 3 ? name : map.shift();
     if (
-      map.length !== 4 ||
+      map.length !== 3 ||
       typeof path !== "string" ||
-      !Array.isArray(statements) ||
-      !Array.isArray(functions) ||
-      !Array.isArray(branches) ||
-      (packed !== "tables" &&
-        !unpackRanges([statements, functions, branches], packed))
+      !map.every(Array.isArray) ||
+      (format !== "tables" && !unpackRanges(map, format))
     )
       throw new Error("Invalid coverage locations");
+    const [statements, functions, branches] = map;
     maps[name] = {
       path,
       statementMap: expand(statements),
@@ -215,6 +214,12 @@ const locationPacking = new Map([
   ["v7:", "deltas"],
   ["v8:", "rows"],
   ["v9:", "short-ranges"],
+  ["v10:", "numeric"],
+  ["v11:", "omitted"],
+  ["v12:", "finite"],
+  ["v13:", "anonymous"],
+  ["v14:", "pairs"],
+  ["v15:", "keyed"],
 ]);
 
 function createCoverageMerger(coverage) {
@@ -244,13 +249,13 @@ function createCoverageMerger(coverage) {
   return (report) => {
     if (typeof report !== "string") return coverage.merge(report);
     let files;
-    const prefix = report.slice(0, 3);
+    const prefix = report.slice(0, report.indexOf(":") + 1);
     const packedMaps = locationPacking.get(prefix);
     const compact = packedMaps !== undefined || prefix === "v4:";
     if (compact || prefix === "v3:") {
-      const end = report.indexOf(":", 3);
+      const end = report.indexOf(":", prefix.length);
       if (end < 0) throw new Error("Missing coverage counters");
-      const encoded = report.slice(3, end);
+      const encoded = report.slice(prefix.length, end);
       previous = readLocations(previous, encoded, packedMaps);
       files = JSON.parse(
         decode(report.slice(end + 1), previous.remaining).toString(),
