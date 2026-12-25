@@ -15,7 +15,6 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import writeFileAtomic from "write-file-atomic";
 
-import { AnalysisCleanupRelease } from "../domain/analysisCleanupRelease.js";
 import {
   analysisErrorWithCloseRejection,
   analysisErrorWithCloseRejections,
@@ -93,6 +92,7 @@ import type { HopperDiagnostic } from "./HopperDiagnostics.js";
 import {
   cleanupHopperSession,
   confirmExternalApplicationExit,
+  HopperCleanupRetry,
   type HopperOwnedResources,
 } from "./HopperCleanup.js";
 import { HOPPER_SHUTDOWN_TIMEOUT_MS } from "./HopperSessionValues.js";
@@ -115,9 +115,9 @@ import {
   DEFAULT_BRIDGE_MAX_REPLY,
   type BridgeMaxReplyBytes,
 } from "../config/bridgeMaxReplyBytes.js";
+import type { BridgeRequestActivity } from "../providers/BridgeRequestActivity.js";
 import {
   HopperRequestQueue,
-  type HopperRequestActivity,
   type HopperRequestFailure,
 } from "./HopperRequestQueue.js";
 import {
@@ -232,10 +232,8 @@ export class HopperClient<
       closed.ok ? { kind: "retry" } : { kind: "return", result: closed },
   });
   #closePromise: Promise<Result<null, AnalysisError>> | undefined;
-  readonly #closeRetries: {
-    session: AnalysisCleanupRelease | undefined;
-    launcher: AnalysisCleanupRelease | undefined;
-  } = { session: undefined, launcher: undefined };
+  readonly #sessionCleanup = new HopperCleanupRetry();
+  readonly #launcherCleanup = new HopperCleanupRetry();
   readonly #onSocketData = (chunk: Buffer): void => {
     this.#responses.push(chunk);
   };
@@ -352,7 +350,7 @@ export class HopperClient<
     return this.#lineage.snapshot();
   }
 
-  requestActivity(): HopperRequestActivity | null {
+  requestActivity(): BridgeRequestActivity | null {
     return this.#requests.activity();
   }
 
@@ -900,22 +898,9 @@ export class HopperClient<
             ),
           ),
         );
-      const retries = this.#closeRetries;
-      if (closed.ok) {
-        retries.session?.confirm();
-        retries.session = undefined;
-      } else
-        (retries.session ??= new AnalysisCleanupRelease()).bindUnowned(
-          closed.error,
-        );
-      if (launcherClosed === undefined || launcherClosed.ok) {
-        retries.launcher?.confirm();
-        retries.launcher = undefined;
-        return closed;
-      }
-      (retries.launcher ??= new AnalysisCleanupRelease()).bindUnowned(
-        launcherClosed.error,
-      );
+      this.#sessionCleanup.observe(closed);
+      this.#launcherCleanup.observe(launcherClosed);
+      if (launcherClosed === undefined || launcherClosed.ok) return closed;
       return closed.ok
         ? launcherClosed
         : err(
