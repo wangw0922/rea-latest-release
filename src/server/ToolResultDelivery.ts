@@ -20,6 +20,7 @@ import {
   projectAnalysisErrorWithoutPartialObservation,
   unretainedEvidenceCandidates,
   type AnalysisErrorProjection,
+  type UnretainedEvidenceCandidate,
 } from "../domain/analysisErrorProjection.js";
 import type {
   AnalysisError,
@@ -45,7 +46,7 @@ import {
   encodeSuccessToolResult,
   encodeToolResultCooperatively,
   errorTextWireBytes,
-  measureMcpResultWithinBudget,
+  measureMcpResultWithinBudgetCooperatively,
   mcpResultStringAllowance,
   MCP_RESULT_STRING_LIMIT,
   NODE_MAX_STRING_LENGTH,
@@ -72,7 +73,7 @@ import {
   type RetainedRecoveryTools,
 } from "./retainedEvidenceResource.js";
 import {
-  boundedFailureSummary,
+  boundedFailureSummarySteps,
   failureEvidence,
 } from "../domain/agentBudgetFailure.js";
 import { jsonValueByteLength } from "../domain/jsonValueByteLength.js";
@@ -439,10 +440,22 @@ export class ToolResultDelivery {
     ];
     const combined = { ...delivered, content };
     if (this.options.channel === "local") return combined;
-    const measured = measureMcpResultWithinBudget(
-      combined,
-      this.resultBudgetBytes,
-    );
+    const signal = currentMcpToolRequest()?.cancellation.signal;
+    let measured;
+    try {
+      measured = await measureMcpResultWithinBudgetCooperatively(
+        combined,
+        this.resultBudgetBytes,
+        signal,
+      );
+      signal?.throwIfAborted();
+    } catch (cause: unknown) {
+      if (!isAborted(signal) || cause !== signal.reason) throw cause;
+      return this.toErrorToolResult(
+        cancelledBy(contract.name, signal),
+        contract.returnsTargetContent,
+      );
+    }
     if (measured.ok) return combined;
     const projected = mcpResponseOverflowProjection({
       completed: true,
@@ -893,7 +906,7 @@ export class ToolResultDelivery {
           ? undefined
           : await retainedEvidenceLinkCooperatively(
               failure,
-              jsonValueByteLength(failure, this.resultBudgetBytes + 1),
+              undefined,
               this.resultBudgetBytes,
               signal,
             )) ??
@@ -931,22 +944,12 @@ export class ToolResultDelivery {
     if (encoded === undefined) return failureResult;
     if (!encoded.ok) {
       let candidateProjection = projected;
-      const rawCandidates = [
-        ...unretainedEvidenceCandidates(candidateProjection),
-      ];
-      const remaining =
-        rawCandidates.length <= 1
-          ? rawCandidates
-          : rawCandidates
-              .map((candidate) => ({
-                candidate,
-                size: errorTextWireBytes(
-                  candidate.value,
-                  this.resultBudgetBytes,
-                ),
-              }))
-              .sort((left, right) => right.size - left.size)
-              .map(({ candidate }) => candidate);
+      const remaining = await rankErrorOmissions(
+        projected,
+        this.resultBudgetBytes,
+        signal,
+      );
+      if (remaining === undefined) return failureResult;
       for (const candidate of remaining) {
         const compact = omitUnretainedEvidenceFromError(
           candidateProjection,
@@ -1094,16 +1097,15 @@ export class ToolResultDelivery {
   }
 }
 
-const measureBudgetedSummary = async (
-  input: Parameters<typeof budgetedSummaryBytesSteps>[0],
+const completeBudgetedSteps = async <Value>(
+  steps: Generator<void, Value>,
   signal: AbortSignal | undefined,
-): Promise<number | undefined> => {
-  signal?.throwIfAborted();
-  const steps = budgetedSummaryBytesSteps(input, signal !== undefined);
+): Promise<Value> => {
   try {
+    signal?.throwIfAborted();
     for (;;) {
       const step = steps.next();
-      if (step.done && step.value === undefined) return undefined;
+      if (step.done && step.value === undefined) return step.value;
       if (signal !== undefined) {
         await dispatchQueuedInterrupts();
         signal.throwIfAborted();
@@ -1111,9 +1113,18 @@ const measureBudgetedSummary = async (
       if (step.done) return step.value;
     }
   } finally {
-    steps.return(undefined);
+    steps.return(undefined as never);
   }
 };
+
+const measureBudgetedSummary = (
+  input: Parameters<typeof budgetedSummaryBytesSteps>[0],
+  signal: AbortSignal | undefined,
+): Promise<number | undefined> =>
+  completeBudgetedSteps(
+    budgetedSummaryBytesSteps(input, signal !== undefined),
+    signal,
+  );
 
 const overBudgetSummary = async (
   evidence: Evidence,
@@ -1279,6 +1290,28 @@ const retainedSummaryExample = (
 const contentBlockBytes = (block: CallToolResult["content"][number]): number =>
   Buffer.byteLength(JSON.stringify(block)) + 1;
 
+const rankErrorOmissions = async (
+  error: AnalysisErrorProjection,
+  budgetBytes: number,
+  signal: AbortSignal | undefined,
+): Promise<UnretainedEvidenceCandidate[] | undefined> => {
+  const candidates = [...unretainedEvidenceCandidates(error)];
+  if (candidates.length <= 1) return candidates;
+  const measured = [];
+  for (const candidate of candidates) {
+    const size = await errorTextWireBytes(candidate.value, budgetBytes, signal);
+    if (size === undefined) return undefined;
+    measured.push({ candidate, size });
+  }
+  if (signal !== undefined) {
+    await dispatchQueuedInterrupts();
+    if (signal.aborted) return undefined;
+  }
+  return measured
+    .sort((left, right) => right.size - left.size)
+    .map(({ candidate }) => candidate);
+};
+
 const unencodedError = (
   structuredContent: { readonly error: AnalysisErrorProjection },
   targetContent: boolean,
@@ -1405,37 +1438,41 @@ const budgetedFailure = async (
   if (budget === undefined) return undefined;
   if (isRefusedEvidenceCapacityFailure(projected)) return undefined;
   const wire = { error: projected } as unknown as JsonValue;
-  const completeBytes = await measureBudgetedSummary(
-    {
-      detail: undefined,
-      evidence: wire,
-      budget,
-      retained: true,
-      pageable: true,
-    },
-    signal,
-  ).catch((cause: unknown) => {
+  try {
+    const completeBytes = await measureBudgetedSummary(
+      {
+        detail: undefined,
+        evidence: wire,
+        budget,
+        retained: true,
+        pageable: true,
+      },
+      signal,
+    );
+    if (completeBytes === undefined || isAborted(signal)) return undefined;
+    const evidence = failureEvidence("mcp", request.tool, wire);
+    const summary = await completeBudgetedSteps(
+      boundedFailureSummarySteps(
+        projected,
+        budget.bytes - ERROR_WRAPPER_BYTES,
+        agentBudgetDelivery({
+          operation: evidence.operation,
+          evidenceId: evidence.evidence_id,
+          completeBytes,
+          budget,
+          recovery: { kind: "session" },
+          failure: { tool: request.tool },
+        }),
+        signal !== undefined,
+      ),
+      signal,
+    );
+    if (isAborted(signal) || !selection.record(evidence).ok) return undefined;
+    return { evidence, projected: summary };
+  } catch (cause: unknown) {
     if (isAborted(signal) && cause === signal.reason) return undefined;
     throw cause;
-  });
-  if (completeBytes === undefined) return undefined;
-  const evidence = failureEvidence("mcp", request.tool, wire);
-  const summary = boundedFailureSummary(
-    projected,
-    budget.bytes - ERROR_WRAPPER_BYTES,
-    agentBudgetDelivery({
-      operation: evidence.operation,
-      evidenceId: evidence.evidence_id,
-      completeBytes,
-      budget,
-      recovery: { kind: "session" },
-      failure: { tool: request.tool },
-    }),
-  );
-  if (signal !== undefined) await dispatchQueuedInterrupts();
-  if (signal?.aborted === true || !selection.record(evidence).ok)
-    return undefined;
-  return { evidence, projected: summary };
+  }
 };
 
 const inlinePartialObservation = (
