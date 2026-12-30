@@ -5,6 +5,7 @@ import {
   AnalysisCleanupLeaseGroup,
 } from "../resources/index.js";
 import type { JsonValue } from "../domain/jsonValue.js";
+import { err, ok, type Result } from "../domain/result.js";
 import { AnalysisError } from "../domain/analysisErrorBase.js";
 import { BrowserObservationError } from "../domain/browserObservationError.js";
 import type { BrowserObservationOperation } from "../domain/browserObservationErrors.js";
@@ -64,40 +65,43 @@ export const bindCdpTransportCleanup = <Failure extends AnalysisError>(
   return failure;
 };
 
+type ConnectionActivity =
+  | { readonly kind: "idle" | "active" }
+  | { readonly kind: "draining"; readonly settle: () => void };
+
 interface OwnedConnection {
   readonly connection: CdpConnection;
   operation: BrowserObservationOperation;
   readonly resource: string;
   readonly cleanupLease: AnalysisCleanupLease;
-  active: boolean;
+  activity: ConnectionActivity;
   activeLeases: number;
-  settled: Promise<void>;
-  settle: () => void;
   reusableUrl: string | undefined;
   evicted: boolean;
   closingTransport: boolean;
   statusUnsubscribe: (() => void) | undefined;
-  cleanup: (() => Promise<void>) | undefined;
-  cleanupAttempted: boolean;
+  readonly finishAttempt: RetryableClose;
   failure: ProviderCleanupError | undefined;
 }
 
-interface BrowserSocketLimits {
-  readonly maxPayloadBytes?: number;
-  readonly commandTimeoutMs: number;
-  readonly handshakeTimeoutMs: number;
-}
+const drainActivity = (record: OwnedConnection): Promise<void> =>
+  new Promise((settle) => {
+    record.activity = { kind: "draining", settle };
+  });
+
+const settleActivity = (record: OwnedConnection): void => {
+  const { activity } = record;
+  record.activity = { kind: "idle" };
+  if (activity.kind === "draining") activity.settle();
+};
 
 interface BrowserSocketWaiter {
   readonly operation: BrowserObservationOperation;
   readonly commandTimeoutMs: number;
   readonly signal: AbortSignal | undefined;
-  readonly resolve: (acquired: {
-    readonly connection: CdpConnection;
-    readonly reused: boolean;
-  }) => void;
+  readonly resolve: (connection: CdpConnection) => void;
   readonly reject: (cause: unknown) => void;
-  detachAbort: () => void;
+  readonly subscription: ReturnType<typeof addAbortListener> | undefined;
 }
 
 interface PendingBrowserSocketOutcome {
@@ -107,7 +111,7 @@ interface PendingBrowserSocketOutcome {
 interface PendingBrowserSocket {
   readonly controller: AbortController;
   readonly waiters: Set<BrowserSocketWaiter>;
-  done: Promise<PendingBrowserSocketOutcome | undefined>;
+  readonly done: Promise<PendingBrowserSocketOutcome | undefined>;
 }
 
 export class CdpTargetSessionOwner {
@@ -124,35 +128,23 @@ export class CdpTargetSessionOwner {
     url: string,
     operation: BrowserObservationOperation,
     options: ExecutionOptions,
-    limits: BrowserSocketLimits,
-  ): Promise<{ readonly connection: CdpConnection; readonly reused: boolean }> {
+    commandTimeoutMs: number,
+  ): Promise<CdpConnection> {
     this.#assertOpen(operation);
     await this.retryPending();
-    const leased = await this.#leaseExistingBrowserSocket(
-      url,
-      operation,
-      options,
-      limits.commandTimeoutMs,
-    );
-    if (leased !== undefined) return leased;
-    return this.#joinPendingBrowserSocket(url, operation, options, limits);
-  }
-
-  async #leaseExistingBrowserSocket(
-    url: string,
-    operation: BrowserObservationOperation,
-    options: ExecutionOptions,
-    commandTimeoutMs: number,
-  ): Promise<
-    { readonly connection: CdpConnection; readonly reused: boolean } | undefined
-  > {
     while (true) {
       this.#assertOpen(operation);
       if (options.signal?.aborted === true)
         throw cancelledBy(operation, options.signal);
       const admitted = this.#browserSockets.get(url);
       const socket = admitted ?? this.#candidateBrowserSockets.get(url);
-      if (socket === undefined) return undefined;
+      if (socket === undefined)
+        return this.#joinPendingBrowserSocket(
+          url,
+          operation,
+          options,
+          commandTimeoutMs,
+        );
       const record = this.#connections.get(socket);
       if (
         record !== undefined &&
@@ -160,20 +152,11 @@ export class CdpTargetSessionOwner {
         !record.evicted &&
         socket.isReusable()
       ) {
-        if (record.activeLeases === 0) {
-          let settle = (): void => undefined;
-          record.settled = new Promise<void>((resolve) => {
-            settle = resolve;
-          });
-          record.settle = settle;
-          record.active = true;
-        }
+        if (record.activity.kind === "idle")
+          record.activity = { kind: "active" };
         record.activeLeases += 1;
         record.operation = operation;
-        return {
-          connection: socket.withOperation(operation, commandTimeoutMs),
-          reused: admitted !== undefined,
-        };
+        return socket.withOperation(operation, commandTimeoutMs);
       }
       if (admitted === socket) this.#browserSockets.delete(url);
       if (this.#candidateBrowserSockets.get(url) === socket)
@@ -190,128 +173,110 @@ export class CdpTargetSessionOwner {
     url: string,
     operation: BrowserObservationOperation,
     options: ExecutionOptions,
-    limits: BrowserSocketLimits,
-  ): Promise<{ readonly connection: CdpConnection; readonly reused: boolean }> {
-    let pending = this.#pendingBrowserSockets.get(url);
-    let startPending: (() => void) | undefined;
-    if (pending === undefined) {
-      const created: PendingBrowserSocket = {
-        controller: new AbortController(),
-        waiters: new Set(),
-        done: Promise.resolve(undefined),
-      };
-      this.#pendingBrowserSockets.set(url, created);
-      startPending = () => {
-        created.done = this.#runPendingBrowserSocket({
-          url,
-          pending: created,
-          initialOperation: operation,
-          limits,
-        });
-      };
-      pending = created;
-    }
-    const activePending = pending;
+    commandTimeoutMs: number,
+  ): Promise<CdpConnection> {
+    const { signal } = options;
+    const pending =
+      this.#pendingBrowserSockets.get(url) ??
+      this.#startBrowserSocket(url, operation, commandTimeoutMs);
     return new Promise((resolve, reject) => {
-      const waiter: BrowserSocketWaiter = {
-        operation,
-        commandTimeoutMs: limits.commandTimeoutMs,
-        signal: options.signal,
-        resolve,
-        reject,
-        detachAbort: () => undefined,
-      };
       const onAbort = (): void => {
-        waiter.detachAbort();
-        if (!activePending.waiters.delete(waiter)) return;
+        waiter.subscription?.[Symbol.dispose]();
+        if (!pending.waiters.delete(waiter)) return;
         const cancelError = cancelledBy(
           operation,
-          carriedReason(options.signal?.reason),
+          carriedReason(signal?.reason),
         );
-        if (activePending.waiters.size > 0) {
+        if (pending.waiters.size > 0) {
           reject(cancelError);
           return;
         }
-        if (this.#pendingBrowserSockets.get(url) === activePending)
+        if (this.#pendingBrowserSockets.get(url) === pending)
           this.#pendingBrowserSockets.delete(url);
-        activePending.controller.abort(options.signal?.reason);
-        void activePending.done.then((outcome) => {
+        pending.controller.abort(signal?.reason);
+        void pending.done.then((outcome) => {
           if (outcome !== undefined)
             reject(rebindPendingConnectFailure(outcome.cleanupFailure, waiter));
           else reject(cancelError);
         }, reject);
       };
-      if (options.signal !== undefined) {
-        const subscription = addAbortListener(options.signal, onAbort);
-        waiter.detachAbort = () => subscription[Symbol.dispose]();
-      }
-      activePending.waiters.add(waiter);
-      if (options.signal?.aborted === true) {
-        onAbort();
-        return;
-      }
-      startPending?.();
+      const waiter: BrowserSocketWaiter = {
+        operation,
+        commandTimeoutMs,
+        signal,
+        resolve,
+        reject,
+        subscription:
+          signal === undefined ? undefined : addAbortListener(signal, onAbort),
+      };
+      pending.waiters.add(waiter);
+      if (signal?.aborted === true) onAbort();
     });
   }
 
-  async #runPendingBrowserSocket(context: {
-    readonly url: string;
-    readonly pending: PendingBrowserSocket;
-    readonly initialOperation: BrowserObservationOperation;
-    readonly limits: BrowserSocketLimits;
-  }): Promise<PendingBrowserSocketOutcome | undefined> {
-    const { url, pending, initialOperation, limits } = context;
-    try {
-      const root = await this.connect(
-        url,
-        initialOperation,
-        { signal: pending.controller.signal },
-        "browser-endpoint",
-        {
-          ...(limits.maxPayloadBytes === undefined
-            ? {}
-            : { maxPayloadBytes: limits.maxPayloadBytes }),
-          commandTimeoutMs: limits.commandTimeoutMs,
-          handshakeTimeoutMs: MAX_NODE_TIMER_DELAY_MS,
-        },
-      );
-      if (this.#pendingBrowserSockets.get(url) === pending)
+  #startBrowserSocket(
+    url: string,
+    initialOperation: BrowserObservationOperation,
+    commandTimeoutMs: number,
+  ): PendingBrowserSocket {
+    const controller = new AbortController();
+    const waiters = new Set<BrowserSocketWaiter>();
+    const opening = this.connect(
+      url,
+      initialOperation,
+      { signal: controller.signal },
+      "browser-endpoint",
+      { commandTimeoutMs, handshakeTimeoutMs: MAX_NODE_TIMER_DELAY_MS },
+    );
+    const pending = {
+      controller,
+      waiters,
+      done: this.#publishBrowserSocket(url, waiters, opening),
+    };
+    this.#pendingBrowserSockets.set(url, pending);
+    return pending;
+  }
+
+  async #publishBrowserSocket(
+    url: string,
+    waiters: Set<BrowserSocketWaiter>,
+    opening: Promise<CdpConnection>,
+  ): Promise<PendingBrowserSocketOutcome | undefined> {
+    const takeWaiters = (): BrowserSocketWaiter[] => {
+      if (this.#pendingBrowserSockets.get(url)?.waiters === waiters)
         this.#pendingBrowserSockets.delete(url);
-      if (pending.waiters.size === 0) {
+      const snapshot = [...waiters];
+      waiters.clear();
+      for (const waiter of snapshot) waiter.subscription?.[Symbol.dispose]();
+      return snapshot;
+    };
+    try {
+      const root = await opening;
+      const callers = takeWaiters();
+      if (callers.length === 0) {
         await this.finish(root);
         return undefined;
       }
       const record = this.#connections.get(root);
       if (record !== undefined) {
         record.reusableUrl = url;
-        record.activeLeases = pending.waiters.size;
+        record.activeLeases = callers.length;
         if (!this.#closing && !record.evicted && root.isReusable())
           this.#candidateBrowserSockets.set(url, root);
       }
-      const snapshot = [...pending.waiters];
-      pending.waiters.clear();
-      for (const waiter of snapshot) {
-        waiter.detachAbort();
-        waiter.resolve({
-          connection: root.withOperation(
-            waiter.operation,
-            waiter.commandTimeoutMs,
-          ),
-          reused: false,
-        });
+      for (const waiter of callers) {
+        waiter.resolve(
+          root.withOperation(waiter.operation, waiter.commandTimeoutMs),
+        );
       }
       return undefined;
     } catch (cause: unknown) {
-      if (this.#pendingBrowserSockets.get(url) === pending)
-        this.#pendingBrowserSockets.delete(url);
-      const snapshot = [...pending.waiters];
-      pending.waiters.clear();
-      for (const waiter of snapshot) {
-        waiter.detachAbort();
+      const callers = takeWaiters();
+      for (const waiter of callers) {
         waiter.reject(rebindPendingConnectFailure(cause, waiter));
       }
       if (
-        snapshot.length === 0 &&
+        callers.length === 0 &&
         ((cause instanceof AnalysisError && cause.cleanupIncomplete) ||
           cause instanceof AggregateError)
       )
@@ -321,7 +286,7 @@ export class CdpTargetSessionOwner {
   }
 
   admitBrowserSocket(url: string, connection: CdpConnection): void {
-    const root = transportRoot(connection);
+    const root = connection.transportRoot;
     const record = this.#connections.get(root);
     if (record === undefined) return;
     record.reusableUrl = url;
@@ -372,45 +337,52 @@ export class CdpTargetSessionOwner {
     connection: CdpConnection,
     cleanup?: () => Promise<boolean>,
   ): Promise<void> {
-    const root = transportRoot(connection);
-    const record = this.#connections.get(root);
+    const record = this.#connections.get(connection.transportRoot);
     if (record === undefined) return;
-    let keepSocket = !record.cleanupLease.released;
-    let cleanupFailure: unknown;
+    let outcome: Result<boolean, unknown> = ok(!record.cleanupLease.released);
     if (cleanup !== undefined && !record.cleanupLease.released) {
       try {
-        keepSocket = await cleanup();
+        outcome = ok(await cleanup());
       } catch (cause: unknown) {
-        keepSocket = false;
-        cleanupFailure = cause;
+        outcome = err(cause);
       }
     }
-    const mustCloseImmediately =
-      !keepSocket || !root.isReusable() || record.failure !== undefined;
     if (record.activeLeases > 0) record.activeLeases -= 1;
-    const canStayOpen =
-      !mustCloseImmediately && !this.#closing && !record.evicted;
-    const admitted =
-      record.reusableUrl !== undefined &&
-      this.#browserSockets.get(record.reusableUrl) === root;
-    const retain = canStayOpen && (admitted || record.activeLeases > 0);
-    if (!retain) this.#evictRecord(record);
+    const disposition = this.#socketDisposition(record, outcome);
+    if (disposition !== "keep") this.#evictRecord(record);
     try {
-      if (mustCloseImmediately || (!retain && record.activeLeases === 0))
-        await this.#releaseTransportRecord(record, cleanupFailure);
-      if (cleanupFailure !== undefined) {
-        const failure =
-          cleanupFailure instanceof CdpTransportCleanupFailure
-            ? cleanupFailure
-            : cleanupError(record, cleanupFailure);
-        throw failure;
-      }
+      if (disposition === "close")
+        await this.#releaseTransportRecord(
+          record,
+          outcome.ok ? undefined : outcome,
+        );
+      if (!outcome.ok)
+        throw outcome.error instanceof CdpTransportCleanupFailure
+          ? outcome.error
+          : cleanupError(record, outcome.error);
     } finally {
-      if (record.activeLeases === 0) {
-        record.active = false;
-        record.settle();
-      }
+      if (record.activeLeases === 0) settleActivity(record);
     }
+  }
+
+  #socketDisposition(
+    record: OwnedConnection,
+    cleanup: Result<boolean, unknown>,
+  ): "keep" | "evict" | "close" {
+    if (
+      !cleanup.ok ||
+      !cleanup.value ||
+      !record.connection.isReusable() ||
+      record.failure !== undefined
+    )
+      return "close";
+    if (this.#closing || record.evicted)
+      return record.activeLeases === 0 ? "close" : "evict";
+    if (record.activeLeases > 0) return "keep";
+    return record.reusableUrl !== undefined &&
+      this.#browserSockets.get(record.reusableUrl) === record.connection
+      ? "keep"
+      : "close";
   }
 
   async evictBrowserSocket(connection: CdpConnection): Promise<void> {
@@ -443,7 +415,7 @@ export class CdpTargetSessionOwner {
         limits,
         (opened) => {
           connection = opened;
-          this.register(opened, operation, resource);
+          this.#register(opened, operation, resource);
         },
       );
     } catch (cause: unknown) {
@@ -481,31 +453,23 @@ export class CdpTargetSessionOwner {
     }
   }
 
-  register(
-    connection: CdpConnection,
+  #register(
+    root: CdpConnection,
     operation: BrowserObservationOperation,
     resource: string,
   ): void {
-    const root = transportRoot(connection);
-    let settle = (): void => undefined;
-    const settled = new Promise<void>((resolve) => {
-      settle = resolve;
-    });
     this.#connections.set(root, {
       connection: root,
       operation,
       resource,
       cleanupLease: new AnalysisCleanupLease(() => root.close(), [resource]),
-      active: true,
+      activity: { kind: "active" },
       activeLeases: 1,
-      settled,
-      settle,
       reusableUrl: undefined,
       evicted: false,
       closingTransport: false,
       statusUnsubscribe: undefined,
-      cleanup: undefined,
-      cleanupAttempted: false,
+      finishAttempt: new RetryableClose(),
       failure: undefined,
     });
   }
@@ -514,30 +478,26 @@ export class CdpTargetSessionOwner {
     connection: CdpConnection,
     cleanup?: () => Promise<void>,
   ): Promise<void> {
-    const root = transportRoot(connection);
-    const record = this.#connections.get(root);
+    const record = this.#connections.get(connection.transportRoot);
     if (record === undefined) return;
     if (record.failure !== undefined) throw record.failure;
-    this.#evictRecord(record);
-    record.cleanup ??= cleanup;
-    record.activeLeases = 0;
-    try {
-      if (!record.cleanupAttempted && record.cleanup !== undefined) {
-        record.cleanupAttempted = true;
-        await record.cleanup();
+    return record.finishAttempt.run(async () => {
+      this.#evictRecord(record);
+      record.activeLeases = 0;
+      try {
+        if (cleanup !== undefined) await cleanup();
+        await this.#releaseTransportRecord(record);
+      } catch (cause: unknown) {
+        const failure =
+          cause instanceof CdpTransportCleanupFailure
+            ? cause
+            : cleanupError(record, cause);
+        record.failure = failure;
+        throw failure;
+      } finally {
+        settleActivity(record);
       }
-      await this.#releaseTransportRecord(record);
-    } catch (cause: unknown) {
-      const failure =
-        cause instanceof CdpTransportCleanupFailure
-          ? cause
-          : cleanupError(record, cause);
-      record.failure = failure;
-      throw failure;
-    } finally {
-      record.active = false;
-      record.settle();
-    }
+    });
   }
 
   async close(): Promise<void> {
@@ -554,7 +514,7 @@ export class CdpTargetSessionOwner {
         !record.cleanupLease.released &&
         (record.failure !== undefined ||
           record.closingTransport ||
-          (!record.active && record.evicted));
+          (record.activity.kind === "idle" && record.evicted));
       if (!needsRelease) continue;
       try {
         await this.#releaseTransportRecord(record);
@@ -593,7 +553,7 @@ export class CdpTargetSessionOwner {
 
   async #releaseTransportRecord(
     record: OwnedConnection,
-    primaryCleanupCause?: unknown,
+    primaryFailure?: { readonly error: unknown },
   ): Promise<void> {
     record.closingTransport = true;
     record.statusUnsubscribe?.();
@@ -606,12 +566,12 @@ export class CdpTargetSessionOwner {
         this.#connections.delete(record.connection);
     } catch (cause: unknown) {
       const combinedCause =
-        primaryCleanupCause === undefined
+        primaryFailure === undefined
           ? cause
           : new AggregateError(
-              [primaryCleanupCause, cause],
+              [primaryFailure.error, cause],
               "Target cleanup and CDP transport close both failed.",
-              { cause: primaryCleanupCause },
+              { cause: primaryFailure.error },
             );
       const failure = cleanupError(record, combinedCause);
       record.failure = failure;
@@ -624,10 +584,10 @@ export class CdpTargetSessionOwner {
       await new Promise<void>((resolve) => this.#admissionWaiters.add(resolve));
     while (true) {
       const active = [...this.#connections.values()].filter(
-        ({ active }) => active,
+        ({ activity }) => activity.kind === "active",
       );
       if (active.length === 0) break;
-      await Promise.all(active.map(({ settled }) => settled));
+      await Promise.all(active.map(drainActivity));
     }
     const failures: CdpTransportCleanupFailure[] = [];
     for (const record of this.#connections.values()) {
@@ -643,10 +603,6 @@ export class CdpTargetSessionOwner {
     if (failures.length > 1) throw aggregateCleanupFailures(failures);
   }
 }
-
-const transportRoot = (connection: CdpConnection): CdpConnection =>
-  (connection as Partial<Pick<CdpConnection, "transportRoot">>).transportRoot ??
-  connection;
 
 const rebindPendingConnectFailure = (
   cause: unknown,
